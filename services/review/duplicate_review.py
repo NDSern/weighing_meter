@@ -51,7 +51,20 @@ SCHEMA = (
     "minio_mock_path TEXT,"
     "created_at TEXT NOT NULL"
     ");"
+    "CREATE TABLE IF NOT EXISTS review_pairs ("
+    "earlier_id TEXT NOT NULL,"
+    "later_id TEXT NOT NULL,"
+    "window_start TEXT NOT NULL,"
+    "window_end TEXT NOT NULL,"
+    "continuous INTEGER NOT NULL,"
+    "reason TEXT NOT NULL,"
+    "decided_at TEXT NOT NULL,"
+    "PRIMARY KEY (earlier_id, later_id)"
+    ");"
 )
+
+# Reasons that may change once more data or metadata arrives; never cached.
+TRANSIENT_REASONS = frozenset({"missing_scale_data", "missing_session_time"})
 
 COLUMNS = (
     "session_id", "started_at", "ended_at", "plate", "plate_status",
@@ -167,6 +180,35 @@ class DuplicateReviewStore:
             connection.commit()
             return cursor.rowcount > 0
 
+    def pair_decisions(self, since_iso):
+        """Prune pairs outside the window and return {(earlier, later): (window, decision)}."""
+        with self._lock, closing(self._connect()) as connection:
+            connection.execute("DELETE FROM review_pairs WHERE window_start < ?", (since_iso,))
+            rows = connection.execute(
+                "SELECT earlier_id, later_id, window_start, window_end, continuous, reason "
+                "FROM review_pairs"
+            ).fetchall()
+            connection.commit()
+        return {
+            (earlier, later): ((start, end), (bool(continuous), reason))
+            for earlier, later, start, end, continuous, reason in rows
+        }
+
+    def record_pairs(self, decisions):
+        """decisions: iterable of (earlier, later, window_start, window_end, continuous, reason)."""
+        decided_at = _now_iso()
+        with self._lock, closing(self._connect()) as connection:
+            connection.executemany(
+                "INSERT OR REPLACE INTO review_pairs "
+                "(earlier_id, later_id, window_start, window_end, continuous, reason, decided_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (earlier, later, start, end, 1 if continuous else 0, reason, decided_at)
+                    for earlier, later, start, end, continuous, reason in decisions
+                ],
+            )
+            connection.commit()
+
 
 class DuplicateReviewer:
     """Group connected continuous-load sessions and emit mock removal intents."""
@@ -178,6 +220,7 @@ class DuplicateReviewer:
         self.mock_dir = mock_dir
         self.reconcile_hours = float(reconcile_hours)
         self.log_fn = log_fn
+        self._transient_logged = set()
 
     def _log(self, level, message, log_fn=None):
         writer = log_fn or self.log_fn
@@ -193,13 +236,18 @@ class DuplicateReviewer:
 
     def review_recent(self, log_fn=None):
         since = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=self.reconcile_hours)
-        sessions = self.store.recent_sessions(since.isoformat())
-        for group in self._groups(sessions, log_fn):
+        since_iso = since.isoformat()
+        sessions = self.store.recent_sessions(since_iso)
+        cached = self.store.pair_decisions(since_iso)
+        for group in self._groups(sessions, log_fn, cached):
             self._review_group(group, log_fn)
 
-    def _groups(self, sessions, log_fn):
+    def _groups(self, sessions, log_fn, cached=None):
         if len(sessions) < 2:
             return []
+        cached = cached or {}
+        decided = []
+        seen_transient = set()
         parent = list(range(len(sessions)))
 
         def find(index):
@@ -215,20 +263,37 @@ class DuplicateReviewer:
 
         for index in range(len(sessions) - 1):
             earlier, later = sessions[index], sessions[index + 1]
-            start = iso_to_epoch(earlier["ended_at"])
-            end = iso_to_epoch(later["started_at"])
+            window = (earlier["ended_at"], later["started_at"])
+            start = iso_to_epoch(window[0])
+            end = iso_to_epoch(window[1])
             if start is None or end is None or end < start:
                 continue
-            continuous, reason = self.reader.continuous_load(start, end)
+            key = (earlier["session_id"], later["session_id"])
+            hit = cached.get(key)
+            if hit and hit[0] == window:
+                continuous, reason = hit[1]
+            else:
+                continuous, reason = self.reader.continuous_load(start, end)
+                should_log = not continuous
+                if reason in TRANSIENT_REASONS:
+                    marker = key + window + (reason,)
+                    seen_transient.add(marker)
+                    should_log = marker not in self._transient_logged
+                    self._transient_logged.add(marker)
+                else:
+                    decided.append(key + window + (continuous, reason))
+                if should_log:
+                    self._log(
+                        "MERGE",
+                        "Duplicate review pair kept separate earlier=%s later=%s reason=%s"
+                        % (earlier["session_id"], later["session_id"], reason),
+                        log_fn,
+                    )
             if continuous:
                 union(index, index + 1)
-            else:
-                self._log(
-                    "MERGE",
-                    "Duplicate review pair kept separate earlier=%s later=%s reason=%s"
-                    % (earlier["session_id"], later["session_id"], reason),
-                    log_fn,
-                )
+        if decided:
+            self.store.record_pairs(decided)
+        self._transient_logged.intersection_update(seen_transient)
         grouped = {}
         for index, session in enumerate(sessions):
             grouped.setdefault(find(index), []).append(session)

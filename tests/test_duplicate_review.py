@@ -218,6 +218,99 @@ class DuplicateReviewTests(unittest.TestCase):
         mqtt = self._payloads(MQTT_MOCK_FILE)[0]
         self.assertTrue(mqtt["provisional"])
 
+    def _counting_reader(self):
+        calls = []
+        original = self.reader.continuous_load
+
+        def counted(start, end):
+            calls.append((start, end))
+            return original(start, end)
+
+        self.reader.continuous_load = counted
+        return calls
+
+    def _recording_log(self):
+        logs = []
+
+        def log(level, message):
+            logs.append((level, message))
+
+        return logs, log
+
+    @staticmethod
+    def _merge_lines(logs, reason):
+        return [m for level, m in logs if level == "MERGE" and "reason=%s" % reason in m]
+
+    def test_decided_pair_is_not_reread_or_relogged(self):
+        readings = _ramp(BASE.date(), BASE, 3) + [(BASE + timedelta(seconds=4), 60.0, 1)]
+        readings += _ramp(BASE.date(), BASE + timedelta(seconds=5), 4)
+        _write_day(self.scale_dir, BASE.date(), readings)
+        calls = self._counting_reader()
+        logs, log = self._recording_log()
+        earlier = _session("a" * 32, BASE - timedelta(seconds=30), BASE)
+        later = _session("b" * 32, BASE + timedelta(seconds=8), BASE + timedelta(seconds=40))
+        self.reviewer.register_session(earlier, log)
+        self.reviewer.register_session(later, log)
+        self.reviewer.reconcile(log)
+        self.reviewer.reconcile(log)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(self._merge_lines(logs, "confirmed_empty")), 1)
+
+        moved = dict(later, started_at=(BASE + timedelta(seconds=7)).isoformat())
+        self.reviewer.register_session(moved, log)
+        self.assertEqual(len(calls), 2)
+
+    def test_transient_reason_is_rechecked_but_logged_once(self):
+        calls = self._counting_reader()
+        logs, log = self._recording_log()
+        earlier = _session("a" * 32, BASE - timedelta(seconds=30), BASE,
+                           weight_source="filtered_peak",
+                           images=["storage/weighbridge/a-cam1.jpg"])
+        later = _session("b" * 32, BASE + timedelta(seconds=8), BASE + timedelta(seconds=40),
+                         images=["storage/weighbridge/b-cam1.jpg"])
+        self.reviewer.register_session(earlier, log)
+        self.reviewer.register_session(later, log)
+        self.reviewer.reconcile(log)
+        self.reviewer.reconcile(log)
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(self._merge_lines(logs, "missing_scale_data")), 1)
+
+        _write_day(self.scale_dir, BASE.date(), _ramp(BASE.date(), BASE, 8))
+        self.reviewer.reconcile(log)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(self.store.has_action("%s->%s" % (earlier["session_id"], later["session_id"])))
+
+    def test_out_of_order_insert_reviews_new_neighbours(self):
+        _write_day(self.scale_dir, BASE.date(), _ramp(BASE.date(), BASE, 80))
+        calls = self._counting_reader()
+        first = _session("a" * 32, BASE - timedelta(seconds=30), BASE,
+                         weight_source="filtered_peak", images=["storage/weighbridge/a1.jpg"])
+        second = _session("b" * 32, BASE + timedelta(seconds=8), BASE + timedelta(seconds=45),
+                          weight_source="filtered_peak", images=["storage/weighbridge/b1.jpg"])
+        third = _session("c" * 32, BASE + timedelta(seconds=55), BASE + timedelta(seconds=75),
+                         images=["storage/weighbridge/c1.jpg", "storage/weighbridge/c2.jpg"])
+        self.reviewer.register_session(first)
+        self.reviewer.register_session(third)
+        self.reviewer.register_session(second)
+
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(self.store.has_action("%s->%s" % (first["session_id"], third["session_id"])))
+        self.assertTrue(self.store.has_action("%s->%s" % (second["session_id"], third["session_id"])))
+
+    def test_pair_cache_prunes_rows_outside_window(self):
+        old = ("a" * 32, "b" * 32, "2026-01-01T00:00:00", "2026-01-01T00:00:10", False, "confirmed_empty")
+        new = ("c" * 32, "d" * 32, "2026-09-01T00:00:00", "2026-09-01T00:00:10", True, "continuous_load")
+        self.store.record_pairs([old, new])
+
+        decisions = self.store.pair_decisions("2026-06-01T00:00:00")
+
+        self.assertEqual(list(decisions), [("c" * 32, "d" * 32)])
+        self.assertEqual(decisions[("c" * 32, "d" * 32)][1], (True, "continuous_load"))
+        with closing(sqlite3.connect(self.store.database_path)) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM review_pairs").fetchone()[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
