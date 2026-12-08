@@ -29,6 +29,7 @@ from config import (
     SCALE_READER_MAX_OPEN_ATTEMPTS,
     SCALE_READER_RECONNECT_INITIAL_SECONDS,
     SCALE_READER_RECONNECT_MAX_SECONDS,
+    SCALE_READER_STALL_REPEAT_SECONDS,
     SCALE_READER_STALL_SECONDS,
     SCALE_DATA_RETENTION_DAYS,
     SQLITE_PASSIVE_CHECKPOINT_SECONDS,
@@ -386,6 +387,9 @@ class D2008Reader:
         self._thread   = None
         self._last_valid_monotonic = None
         self._outage_started_monotonic = None
+        self._last_stall_report_monotonic = None
+        self.stall_repeat_seconds = SCALE_READER_STALL_REPEAT_SECONDS
+        self._data_announced = False
         self._reconnect_count = 0
         self._open_failures = 0
         self._last_log   = 0.0
@@ -461,7 +465,8 @@ class D2008Reader:
                     # stale weights onto the new serial stream.
                     self._reset_stability_history()
                     self._parser = D2008Parser()
-                    print(f"[READER] Kết nối thành công: {self.port}")
+                    if self._outage_started_monotonic is None:
+                        print(f"[READER] Kết nối thành công: {self.port}")
                     self.state = "running"
                     self._last_valid_monotonic = time.monotonic()
                     while self._running:
@@ -476,6 +481,9 @@ class D2008Reader:
                                 self._handle_frame(frame)
                             if valid_frame:
                                 self._last_valid_monotonic = now
+                                if not self._data_announced:
+                                    self._data_announced = True
+                                    print(f"[READER] Đang nhận dữ liệu: {self.port}")
                                 if self._outage_started_monotonic is not None:
                                     outage_s = now - self._outage_started_monotonic
                                     self._emit_health("recovered", outage_seconds=outage_s)
@@ -539,9 +547,17 @@ class D2008Reader:
         now = time.monotonic()
         self.last_error = reason
         self.state = "stalled"
+        self._data_announced = False
         if self._outage_started_monotonic is None:
             self._outage_started_monotonic = now
+            self._last_stall_report_monotonic = now
             self._emit_health("stalled", reason=reason)
+        elif now - self._last_stall_report_monotonic >= self.stall_repeat_seconds:
+            self._last_stall_report_monotonic = now
+            self._emit_health(
+                "stalled_ongoing", reason=reason,
+                outage_seconds=now - self._outage_started_monotonic,
+            )
 
     def _emit_health(self, event, **details):
         if not self.on_health:

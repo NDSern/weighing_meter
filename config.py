@@ -11,6 +11,10 @@ BAUD_RATE = 9600
 SCALE_READER_STALL_SECONDS = 30.0
 SCALE_READER_RECONNECT_INITIAL_SECONDS = 1.0
 SCALE_READER_RECONNECT_MAX_SECONDS = 30.0
+# While a stall continues, re-report it at this interval; escalate to ERROR
+# once the outage reaches SCALE_READER_STALL_ERROR_SECONDS.
+SCALE_READER_STALL_REPEAT_SECONDS = 900.0
+SCALE_READER_STALL_ERROR_SECONDS = 3600.0
 # Consecutive serial-open failures before the reader is declared unrecoverable.
 # A silent-but-open port keeps reconnecting forever; an absent port fails fast so
 # the service can restart rather than run forever with no scale input.
@@ -316,6 +320,8 @@ def validate_runtime_config():
         "SCALE_READER_STALL_SECONDS",
         "SCALE_READER_RECONNECT_INITIAL_SECONDS",
         "SCALE_READER_RECONNECT_MAX_SECONDS",
+        "SCALE_READER_STALL_REPEAT_SECONDS",
+        "SCALE_READER_STALL_ERROR_SECONDS",
         "WEIGHT_THRESHOLD",
         "BAUD_RATE",
         "SCALE_DATA_RETENTION_DAYS",

@@ -1,10 +1,11 @@
+import io
 import json
 import tempfile
 import unittest
 import sys
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 
@@ -145,6 +146,57 @@ class WeightStabilityTests(unittest.TestCase):
         self.assertIsNotNone(self.reader.latest)
         self.assertEqual(self.reader.latest.weight, 1000)
         self.assertIsNotNone(health[-1][1]["last_valid_timestamp"])
+
+    def test_stall_repeats_at_interval_while_outage_continues(self):
+        health = []
+        self.reader.on_health = lambda event, details: health.append((event, details))
+        self.reader.stall_repeat_seconds = 900.0
+
+        with unittest.mock.patch(
+            "d2008_scale_reader.time.monotonic",
+            side_effect=[100.0, 500.0, 1000.0, 1100.0, 1900.0],
+        ):
+            for _ in range(5):
+                self.reader._mark_stalled("no checksum-valid frames")
+
+        self.assertEqual(
+            [event for event, _ in health], ["stalled", "stalled_ongoing", "stalled_ongoing"],
+        )
+        self.assertEqual(health[1][1]["outage_seconds"], 900.0)
+        self.assertEqual(health[2][1]["outage_seconds"], 1800.0)
+
+    def test_connect_message_not_repeated_during_outage(self):
+        class SilentSerial:
+            is_open = True
+            in_waiting = 0
+
+            def read(self, _size):
+                return b""
+
+            def close(self):
+                self.is_open = False
+
+        health = []
+        self.reader.stall_seconds = 0.01
+        self.reader.reconnect_initial_seconds = 0.001
+        self.reader.reconnect_max_seconds = 0.001
+        self.reader.stall_repeat_seconds = 0.0
+
+        def on_health(event, _details):
+            health.append(event)
+            if len(health) >= 3:
+                self.reader._running = False
+
+        self.reader.on_health = on_health
+        self.reader._running = True
+        out = io.StringIO()
+        with unittest.mock.patch(
+            "d2008_scale_reader.serial.Serial", side_effect=lambda *a, **k: SilentSerial(),
+        ), redirect_stdout(out):
+            self.reader._run()
+
+        self.assertEqual(health, ["stalled", "stalled_ongoing", "stalled_ongoing"])
+        self.assertEqual(out.getvalue().count("Kết nối thành công"), 1)
 
     def test_stop_signals_reconnect_backoff(self):
         self.reader._running = True
@@ -1801,6 +1853,23 @@ class SessionWeightTests(unittest.TestCase):
             call.args[0] == "METRIC" and '"event":"scale_reader_stalled"' in call.args[1]
             for call in log.call_args_list
         ))
+
+    def test_ongoing_stall_warns_then_escalates_to_error(self):
+        manager = SessionManager(Mock())
+        log = Mock()
+        details = {"reconnect_count": 15, "reason": "no checksum-valid frames"}
+
+        manager.on_scale_reader_health("stalled_ongoing", dict(details, outage_seconds=900.0), log)
+        manager.on_scale_reader_health("stalled_ongoing", dict(details, outage_seconds=3600.0), log)
+
+        levels = [c.args[0] for c in log.call_args_list if c.args[0] in ("WARNING", "ERROR")]
+        self.assertEqual(levels, ["WARNING", "ERROR"])
+        metrics = [
+            c for c in log.call_args_list
+            if c.args[0] == "METRIC" and '"event":"scale_reader_stall_ongoing"' in c.args[1]
+        ]
+        self.assertEqual(len(metrics), 2)
+        self.assertFalse(manager._scale_recovery_blocked)
 
     def test_scale_reader_stall_blocks_plate_until_fresh_empty_dwell(self):
         manager = SessionManager(Mock())

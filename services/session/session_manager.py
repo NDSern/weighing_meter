@@ -39,6 +39,7 @@ from config import (
     PEAK_MOVEMENT_CANCEL_KG,
     PEAK_MOVEMENT_CONFIRM_FRAMES,
     SAVE_ABSORBED_PEAK_CANDIDATE_EVIDENCE,
+    SCALE_READER_STALL_ERROR_SECONDS,
     SESSION_CONTINUE_AFTER_PLATE_LOSS_WITH_WEIGHT,
     SESSION_FINALIZATION_DB,
     SESSION_END_EMPTY_DWELL_SECONDS,
@@ -310,6 +311,17 @@ class SessionManager:
         metric_details = {key: value for key, value in details.items() if key != "event"}
         if event == "recovered":
             log_metric(log_fn, "scale_reader_recovered", **metric_details)
+            return
+        if event == "stalled_ongoing":
+            log_metric(log_fn, "scale_reader_stall_ongoing", **metric_details)
+            outage = details.get("outage_seconds") or 0.0
+            level = "ERROR" if outage >= SCALE_READER_STALL_ERROR_SECONDS else "WARNING"
+            log_fn(
+                level,
+                f"Scale reader still stalled for {outage / 60:.0f} min "
+                f"(reconnects={details.get('reconnect_count')}, reason={details.get('reason')}); "
+                "no weighing until scale data resumes",
+            )
             return
         if event != "stalled":
             return
