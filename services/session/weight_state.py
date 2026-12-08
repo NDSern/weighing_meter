@@ -2,7 +2,6 @@
 
 import statistics
 from collections import Counter, deque
-from datetime import datetime
 
 from config import (
     SESSION_STABLE_WEIGHT_WINDOW,

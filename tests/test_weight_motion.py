@@ -1,6 +1,5 @@
 import unittest
 import sys
-import os
 
 sys.modules.setdefault("serial", __import__("unittest.mock", fromlist=["Mock"]).Mock())
 sys.modules.setdefault("cv2", __import__("unittest.mock", fromlist=["Mock"]).Mock())
@@ -10,7 +9,6 @@ sys.modules.setdefault("minio.error", __import__("unittest.mock", fromlist=["Moc
 from services.session.weight_motion import (
     DEPARTURE,
     RISE,
-    MotionDecision,
     WeightMotion,
 )
 

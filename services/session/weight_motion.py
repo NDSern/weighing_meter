@@ -21,7 +21,7 @@ rising samples are retained for new-session seeding.
 import statistics
 from collections import deque
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Optional
 
 from config import (
     SESSION_DROP_DWELL_SECONDS,
