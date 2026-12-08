@@ -144,6 +144,45 @@ class MqttPayloadTests(unittest.TestCase):
         self.assertFalse(result)
         self.assertIn("rejected rc=4", service._log.call_args.args[1])
 
+    def _rejecting_service(self, rc):
+        service = MqttService.__new__(MqttService)
+        service._client = Mock()
+        service._client.publish.return_value = Mock(rc=rc)
+        service._log = Mock()
+        return service
+
+    def _publish(self, service):
+        with patch("mqtt_service.mqtt.MQTT_ERR_SUCCESS", 0), patch("mqtt_service.mqtt.MQTT_ERR_NO_CONN", 4):
+            return service.publish_weighbridge_event({
+                "offline_event_id": "event-retry",
+                "official_plate": "15C-240.84",
+                "stable_weight": 28400,
+            })
+
+    def test_not_connected_rejection_logged_once_per_disconnect(self):
+        service = self._rejecting_service(4)
+
+        results = [self._publish(service) for _ in range(5)]
+
+        self.assertEqual(results, [False] * 5)
+        self.assertEqual([c.args[0] for c in service._log.call_args_list], ["WARNING"])
+
+        service._on_connect(None, None, None, 0, None)
+        summary = service._log.call_args_list[-1].args[1]
+        self.assertIn("4 further not-connected rejections", summary)
+
+        service._log.reset_mock()
+        self._publish(service)
+        self.assertEqual([c.args[0] for c in service._log.call_args_list], ["WARNING"])
+
+    def test_other_rejection_codes_still_log_each_error(self):
+        service = self._rejecting_service(5)
+
+        for _ in range(3):
+            self._publish(service)
+
+        self.assertEqual([c.args[0] for c in service._log.call_args_list], ["ERROR"] * 3)
+
     def test_publish_ack_timeout_returns_false(self):
         info = Mock(rc=0, mid=42)
         info.is_published.return_value = False

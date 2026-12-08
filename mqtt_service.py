@@ -102,6 +102,10 @@ def serialize_weighbridge_payload(payload: dict) -> str:
 class MqttService:
     """Manages MQTT connection and publishes weighbridge events."""
 
+    # Not-connected rejections are logged once per disconnect, then counted.
+    _no_conn_logged = False
+    _no_conn_suppressed = 0
+
     def __init__(self, on_log=None):
         self._log = on_log or _log
         self._connected = False
@@ -127,6 +131,14 @@ class MqttService:
         if self._is_success(reason_code):
             self._connected = True
             self._log("INFO", f"Connected to MQTT broker {MQTT_HOST}:{MQTT_PORT}")
+            if self._no_conn_logged:
+                self._log(
+                    "INFO",
+                    f"MQTT reconnected; {self._no_conn_suppressed} further not-connected "
+                    "rejections were suppressed, outbox will retry",
+                )
+            self._no_conn_logged = False
+            self._no_conn_suppressed = 0
         else:
             self._connected = False
             self._log("ERROR", f"MQTT connect failed (rc={reason_code})")
@@ -192,6 +204,17 @@ class MqttService:
                 qos=MQTT_QOS,
                 retain=False,
             )
+            if info.rc == mqtt.MQTT_ERR_NO_CONN:
+                if self._no_conn_logged:
+                    self._no_conn_suppressed += 1
+                    return False
+                self._no_conn_logged = True
+                self._log(
+                    "WARNING",
+                    f"MQTT publish rejected rc={info.rc} (broker not connected): plate={plate}, "
+                    f"weight={weight:.3f} kg; further rejections suppressed until reconnect",
+                )
+                return False
             if info.rc != mqtt.MQTT_ERR_SUCCESS:
                 self._log("ERROR", f"MQTT publish rejected rc={info.rc}: plate={plate}, weight={weight:.3f} kg")
                 return False
